@@ -242,6 +242,11 @@ SESSION_DIR_RAW, SESSION_DIR_ENV_KEY = _resolve_config_value(
 )
 SESSION_DIR = pathlib.Path(SESSION_DIR_RAW).expanduser()
 SESSION_DIR.mkdir(parents=True, exist_ok=True)
+ACTIVE_SESSION_DIR = SESSION_DIR / "active"
+ARCHIVE_SESSION_DIR = SESSION_DIR / "archive"
+RUNBOOK_DIR = SESSION_DIR / "runbooks"
+for directory in (ACTIVE_SESSION_DIR, ARCHIVE_SESSION_DIR, RUNBOOK_DIR):
+    directory.mkdir(parents=True, exist_ok=True)
 LLM_CA_CERT_PATH_RAW, LLM_CA_CERT_PATH_ENV_KEY = _resolve_config_value(
     "LLM_CA_CERT_PATH", ["SSL_CERT_FILE"], ""
 )
@@ -265,6 +270,16 @@ def c(code: str, text: str) -> str:
 
 def print_agent(msg: str):
     print(f"\n{c(CYAN+BOLD, '[agent]')} {msg}")
+
+def print_assistant(msg: str):
+    if not msg.strip():
+        return
+    print()
+    for line in msg.splitlines():
+        if line.strip():
+            print(f"  {line}")
+        else:
+            print()
 
 def print_thought(msg: str):
     for line in textwrap.wrap(msg, width=80):
@@ -544,12 +559,14 @@ TOOLS = [
 
 SAFE_PREFIXES = (
     "oc get", "oc describe", "oc logs", "oc events",
+    "oc rollout status",
     "oc adm top", "oc adm node-logs", "oc adm must-gather",
     "oc adm certificate", "oc adm policy",
     "oc explain", "oc status", "oc whoami", "oc version",
     "oc cluster-info", "oc api-resources", "oc api-versions",
     "oc auth can-i",
     "kubectl get", "kubectl describe", "kubectl logs",
+    "kubectl rollout status",
     "kubectl top", "kubectl explain", "kubectl auth can-i",
 )
 
@@ -807,7 +824,8 @@ def _extract_case_summary(
     messages: list,
     issue: str,
     cluster_ctx: str,
-    namespace: str
+    namespace: str,
+    status: str = "resolved",
 ) -> dict:
     """Build a compact reusable case summary instead of storing the full chat."""
     tool_call_map = {}
@@ -863,32 +881,31 @@ def _extract_case_summary(
         summary_title_parts.append(report_finding["suspected_cause"])
     title = _shorten(" - ".join(part for part in summary_title_parts if part), 90)
 
-    keywords = sorted(
+    retrieval_terms = sorted(
         _tokenize(" ".join([
             issue,
-            cluster_ctx or "",
-            namespace or "",
             report_finding.get("finding", ""),
             report_finding.get("suspected_cause", ""),
+            " ".join(operator_inputs[:2]),
+            " ".join(diagnostic_commands[:4]),
             " ".join(resolution_commands[:3]),
-            final_assistant,
         ]))
-    )[:12]
+    )[:18]
 
-    status = "resolved" if final_assistant else "incomplete"
     resolution_summary = _shorten(
         verification_notes[-1] if verification_notes else final_assistant,
         260,
     )
 
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "timestamp": datetime.datetime.now().isoformat(),
         "title": title,
         "issue": issue,
         "cluster_ctx": cluster_ctx,
         "namespace": namespace,
         "status": status,
+        "resolved_by_operator": status == "resolved",
         "suspected_cause": report_finding.get("suspected_cause", ""),
         "finding": report_finding.get("finding", ""),
         "operator_inputs": operator_inputs[:3],
@@ -897,7 +914,7 @@ def _extract_case_summary(
         "resolution_commands": resolution_commands[:6],
         "resolution_summary": resolution_summary,
         "final_outcome": _shorten(final_assistant, 280),
-        "keywords": keywords,
+        "retrieval_terms": retrieval_terms,
         "resume_context": _shorten(
             " | ".join(
                 part for part in [
@@ -909,7 +926,7 @@ def _extract_case_summary(
             ),
             700,
         ),
-    }
+}
 
 
 def _session_filename(summary: dict) -> pathlib.Path:
@@ -921,14 +938,65 @@ def _session_filename(summary: dict) -> pathlib.Path:
     if cause_slug and cause_slug != "session":
         parts.append(cause_slug)
     filename = "_".join(part for part in parts if part)
-    return SESSION_DIR / f"{filename}.json"
+    return ARCHIVE_SESSION_DIR / f"{filename}.json"
 
 
-def save_session(messages: list, issue: str, cluster_ctx: str, namespace: str):
+def _new_session_id(issue: str) -> str:
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    return f"{ts}_{_slugify(issue, 40)}"
+
+
+def _active_session_path(session_id: str) -> pathlib.Path:
+    return ACTIVE_SESSION_DIR / f"{session_id}.json"
+
+
+def save_active_session(
+    messages: list,
+    issue: str,
+    cluster_ctx: str,
+    namespace: str,
+    session_id: str,
+):
+    """Overwrite the live session snapshot for crash-safe resume."""
+    if len(messages) <= 1:
+        return
+
+    payload = {
+        "schema_version": 3,
+        "type": "active_session",
+        "session_id": session_id,
+        "timestamp": datetime.datetime.now().isoformat(),
+        "issue": issue,
+        "cluster_ctx": cluster_ctx,
+        "namespace": namespace,
+        "status": "active",
+        "messages": messages,
+    }
+
+    path = _active_session_path(session_id)
+    try:
+        with open(path, "w") as f:
+            json.dump(payload, f, indent=2)
+    except Exception as e:
+        print(f"\n{c(RED, f'Could not save active session: {e}')}", file=sys.stderr)
+
+
+def save_session(
+    messages: list,
+    issue: str,
+    cluster_ctx: str,
+    namespace: str,
+    status: str = "resolved",
+    runbook_metadata: dict = None,
+):
     """Persist a compact reusable case summary instead of the full transcript."""
     if len(messages) <= 1:
         return  # Only system prompt — nothing happened
-    data = _extract_case_summary(messages, issue, cluster_ctx, namespace)
+    data = _extract_case_summary(messages, issue, cluster_ctx, namespace, status=status)
+    if runbook_metadata:
+        data["runbook_path"] = runbook_metadata.get("path", "")
+        data["runbook_sections"] = runbook_metadata.get("sections", {})
+        data["runbook_retrieval_terms"] = runbook_metadata.get("retrieval_terms", [])
     path = _session_filename(data)
     try:
         with open(path, "w") as f:
@@ -942,6 +1010,32 @@ def load_session(path: str) -> dict:
     """Load a previously saved session from disk."""
     with open(path) as f:
         return json.load(f)
+
+
+def archive_session(
+    messages: list,
+    issue: str,
+    cluster_ctx: str,
+    namespace: str,
+    session_id: str,
+    runbook_metadata: dict = None,
+):
+    """Persist a resolved case summary and remove its live snapshot."""
+    save_session(
+        messages,
+        issue,
+        cluster_ctx,
+        namespace,
+        status="resolved",
+        runbook_metadata=runbook_metadata,
+    )
+
+    active_path = _active_session_path(session_id)
+    try:
+        if active_path.exists():
+            active_path.unlink()
+    except Exception as e:
+        print(f"\n{c(RED, f'Could not remove active session: {e}')}", file=sys.stderr)
 
 
 def _resume_messages_from_summary(data: dict) -> list:
@@ -969,49 +1063,81 @@ def _resume_messages_from_summary(data: dict) -> list:
     ]
 
 
-def _session_match_score(data: dict, issue: str, cluster_ctx: str, namespace: str) -> float:
+def _weighted_token_overlap(query_tokens: set[str], text: str, weight: float) -> tuple[float, list[str]]:
+    """Return weighted score and the specific overlapping tokens for a field."""
+    field_tokens = _tokenize(text)
+    if not query_tokens or not field_tokens:
+        return 0.0, []
+
+    overlap = sorted(query_tokens & field_tokens)
+    return len(overlap) * weight, overlap
+
+
+def _session_match_score(data: dict, issue: str, cluster_ctx: str, namespace: str) -> tuple[float, list[str]]:
     """Score how relevant a saved case summary is to a new issue."""
-    haystack_tokens = set(data.get("keywords", []))
-    haystack_tokens |= _tokenize(" ".join([
-        data.get("issue", ""),
-        data.get("title", ""),
-        data.get("finding", ""),
-        data.get("suspected_cause", ""),
-        data.get("resolution_summary", ""),
-        " ".join(data.get("resolution_commands", [])),
-    ]))
     issue_tokens = _tokenize(issue)
+    if not issue_tokens:
+        return 0.0, []
 
-    if not issue_tokens or not haystack_tokens:
-        return 0.0
+    score = 0.0
+    reasons: list[str] = []
 
-    overlap = len(issue_tokens & haystack_tokens)
-    score = overlap * 10
+    weighted_fields = [
+        ("same issue wording", data.get("issue", ""), 10.0),
+        ("matching title", data.get("title", ""), 8.0),
+        ("matching suspected cause", data.get("suspected_cause", ""), 7.0),
+        ("matching finding", data.get("finding", ""), 6.0),
+        ("matching resolution summary", data.get("resolution_summary", ""), 4.0),
+        ("matching retrieval terms", " ".join(data.get("retrieval_terms", [])), 3.0),
+        ("matching runbook terms", " ".join(data.get("runbook_retrieval_terms", [])), 3.5),
+        ("matching resolution commands", " ".join(data.get("resolution_commands", [])), 2.5),
+        ("matching diagnostic commands", " ".join(data.get("diagnostic_commands", [])), 1.5),
+    ]
+
+    for label, text, weight in weighted_fields:
+        field_score, overlap = _weighted_token_overlap(issue_tokens, text, weight)
+        if field_score <= 0:
+            continue
+        score += field_score
+        reasons.append(f"{label}: {', '.join(overlap[:4])}")
 
     if cluster_ctx and data.get("cluster_ctx") == cluster_ctx:
-        score += 3
+        score += 4.0
+        reasons.append("same cluster context")
     if namespace and data.get("namespace") == namespace:
-        score += 2
-    if data.get("status") == "resolved":
-        score += 1
+        score += 3.0
+        reasons.append("same namespace")
+    if data.get("resolved_by_operator"):
+        score += 2.0
+        reasons.append("operator-confirmed resolution")
+    elif data.get("status") == "resolved":
+        score += 1.0
 
-    return float(score)
+    # Reject weak lexical matches so retrieval stays sparse and relevant.
+    if score < 12.0:
+        return 0.0, []
+
+    return score, reasons[:4]
 
 
 def find_relevant_sessions(issue: str, cluster_ctx: str, namespace: str, limit: int = 3) -> list[dict]:
     """Return compact summaries of similar past cases for retrieval."""
     candidates = []
-    for session_file in SESSION_DIR.glob("*.json"):
+    for session_file in ARCHIVE_SESSION_DIR.glob("*.json"):
         try:
             data = json.loads(session_file.read_text())
         except Exception:
             continue
 
-        score = _session_match_score(data, issue, cluster_ctx, namespace)
+        if data.get("status") != "resolved":
+            continue
+
+        score, reasons = _session_match_score(data, issue, cluster_ctx, namespace)
         if score <= 0:
             continue
 
         data["_score"] = score
+        data["_match_reasons"] = reasons
         data["_path"] = str(session_file)
         candidates.append(data)
 
@@ -1038,32 +1164,115 @@ def _format_session_references(references: list[dict]) -> str:
             lines.append(
                 "  Key commands: " + "; ".join(ref["resolution_commands"][:2])
             )
+        if ref.get("runbook_path"):
+            lines.append(f"  Runbook: {ref['runbook_path']}")
+        runbook_sections = ref.get("runbook_sections", {})
+        if ref.get("_score", 0) >= 20 and runbook_sections:
+            for section_name in ("Root Cause", "Diagnostic Steps", "Resolution", "Verification"):
+                section_text = runbook_sections.get(section_name)
+                if section_text:
+                    lines.append(
+                        f"  Runbook {section_name}: {_shorten(' '.join(section_text.split()), 220)}"
+                    )
+        if ref.get("_match_reasons"):
+            lines.append("  Why relevant: " + "; ".join(ref["_match_reasons"]))
         if ref.get("_path"):
             lines.append(f"  Saved case: {ref['_path']}")
         blocks.append("\n".join(lines))
 
-    return "Relevant past cases:\n" + "\n\n".join(blocks)
+    return (
+        "Relevant past cases:\n"
+        "Use these as hints only when the symptoms align. Verify with fresh cluster evidence before reusing a prior diagnosis or fix.\n\n"
+        + "\n\n".join(blocks)
+    )
 
 
 def list_sessions():
     """Print the most recent saved sessions."""
-    sessions = sorted(SESSION_DIR.glob("*.json"), reverse=True)
-    if not sessions:
+    active_sessions = sorted(ACTIVE_SESSION_DIR.glob("*.json"), reverse=True)
+    archive_sessions = sorted(ARCHIVE_SESSION_DIR.glob("*.json"), reverse=True)
+    if not active_sessions and not archive_sessions:
         print("No saved sessions found.")
         print(f"Sessions are stored in: {SESSION_DIR}")
         return
-    print(f"\n{'#':<4} {'File':<60} {'Title'}")
-    print("─" * 120)
-    for i, s in enumerate(sessions[:20], 1):
-        try:
-            data = json.loads(s.read_text())
-            title = data.get("title") or data.get("issue", "?")
-            print(f"{i:<4} {s.name:<60} {title[:55]}")
-        except Exception:
-            print(f"{i:<4} {s.name}")
-    print(f"\nFull path: {SESSION_DIR}")
+    if active_sessions:
+        print(f"\nActive sessions ({ACTIVE_SESSION_DIR}):")
+        print(f"{'#':<4} {'File':<60} {'Issue'}")
+        print("─" * 120)
+        for i, s in enumerate(active_sessions[:10], 1):
+            try:
+                data = json.loads(s.read_text())
+                title = data.get("issue", "?")
+                print(f"{i:<4} {s.name:<60} {title[:55]}")
+            except Exception:
+                print(f"{i:<4} {s.name}")
+
+    if archive_sessions:
+        print(f"\nArchived sessions ({ARCHIVE_SESSION_DIR}):")
+        print(f"{'#':<4} {'File':<60} {'Title'}")
+        print("─" * 120)
+        for i, s in enumerate(archive_sessions[:20], 1):
+            try:
+                data = json.loads(s.read_text())
+                title = data.get("title") or data.get("issue", "?")
+                print(f"{i:<4} {s.name:<60} {title[:55]}")
+            except Exception:
+                print(f"{i:<4} {s.name}")
+
+    print(f"\nRunbooks path: {RUNBOOK_DIR}")
 
 # ── Runbook generation ────────────────────────────────────────────────────────
+
+RUNBOOK_SECTION_NAMES = (
+    "Symptom",
+    "Environment",
+    "Root Cause",
+    "Diagnostic Steps",
+    "Resolution",
+    "Verification",
+    "Prevention",
+)
+
+
+def _extract_runbook_sections(runbook_markdown: str) -> dict[str, str]:
+    """Parse the generated runbook into section text keyed by heading."""
+    sections: dict[str, list[str]] = {}
+    current_section = None
+
+    for raw_line in runbook_markdown.splitlines():
+        line = raw_line.rstrip()
+        if line.startswith("## "):
+            heading = line[3:].strip()
+            current_section = heading if heading in RUNBOOK_SECTION_NAMES else None
+            if current_section:
+                sections.setdefault(current_section, [])
+            continue
+
+        if current_section is not None:
+            sections[current_section].append(line)
+
+    return {
+        name: "\n".join(lines).strip()
+        for name, lines in sections.items()
+        if any(line.strip() for line in lines)
+    }
+
+
+def _build_runbook_metadata(runbook_markdown: str, runbook_path: pathlib.Path) -> dict:
+    """Create structured metadata so runbooks can improve future retrieval."""
+    sections = _extract_runbook_sections(runbook_markdown)
+    retrieval_terms = sorted(
+        _tokenize(" ".join(
+            sections.get(name, "")
+            for name in ("Symptom", "Root Cause", "Diagnostic Steps", "Resolution", "Verification")
+        ))
+    )[:20]
+
+    return {
+        "path": str(runbook_path),
+        "sections": sections,
+        "retrieval_terms": retrieval_terms,
+    }
 
 def generate_runbook(messages: list, issue: str, cluster_ctx: str) -> str:
     """Ask the LLM to distil the session into a reusable runbook."""
@@ -1142,12 +1351,105 @@ def _tool_call_retry_message() -> dict:
     }
 
 
+def _assistant_message_needs_reply(final_content: str) -> bool:
+    """Heuristic: detect when the assistant likely ended with an open question/offer."""
+    text = (final_content or "").strip().lower()
+    if not text:
+        return False
+    if "?" in text:
+        return True
+
+    offer_phrases = (
+        "if you want",
+        "i can also",
+        "i can watch",
+        "would you like",
+        "do you want",
+        "shall i",
+        "should i",
+        "let me know if",
+    )
+    return any(phrase in text for phrase in offer_phrases)
+
+
+def _prompt_for_follow_up(final_content: str = "") -> tuple[Optional[str], bool]:
+    """
+    Give the operator a chance to continue the current investigation.
+
+    Returns:
+      - (follow_up, False) when the conversation should continue
+      - (None, True) when the operator explicitly confirms the issue is resolved
+    """
+    needs_reply = _assistant_message_needs_reply(final_content)
+
+    while True:
+        prompt = (
+            "  Anything else for this same investigation? "
+            "Type a follow-up, or press Enter to review closeout options: "
+        )
+        if needs_reply:
+            prompt = (
+                "  Reply to the agent's question or offer. "
+                "Press Enter only if you want to consider closing this investigation: "
+            )
+        elif not (final_content or "").strip():
+            prompt = (
+                "  Continue this investigation? "
+                "Type the next detail/question, or press Enter to review closeout options: "
+            )
+
+        try:
+            follow_up = input(prompt).strip()
+        except (EOFError, KeyboardInterrupt):
+            return None, False
+
+        if follow_up:
+            return follow_up, False
+
+        close_prompt = f"  Mark this investigation as resolved? [{BOLD}y{RESET}/N]: "
+        if needs_reply:
+            close_prompt = (
+                f"  The agent still has a pending question or offer. "
+                f"Mark this investigation as resolved anyway? [{BOLD}y{RESET}/N]: "
+            )
+
+        try:
+            resolved = input(close_prompt).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return None, False
+
+        if resolved in ("y", "yes"):
+            return None, True
+
+
+def _prompt_for_runbook(messages: list, initial_issue: str, cluster_ctx: str) -> Optional[dict]:
+    """Optionally generate a reusable runbook and return its metadata."""
+    print()
+    try:
+        want_rb = input(
+            f"  Generate a runbook from this session? [{BOLD}y{RESET}/N]: "
+        ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+    if want_rb not in ("y", "yes"):
+        return None
+
+    print(f"\n  {c(DIM, 'Generating runbook...')}\n")
+    rb = generate_runbook(messages, initial_issue, cluster_ctx)
+    rb_path = RUNBOOK_DIR / f"runbook_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+    rb_path.write_text(rb)
+    print(rb)
+    print(f"\n{c(GREEN, f'Runbook saved → {rb_path}')}\n")
+    return _build_runbook_metadata(rb, rb_path)
+
+
 def _close_session(
     messages: list,
     initial_issue: str,
     cluster_ctx: str,
     final_content: str = "",
-) -> Optional[str]:
+) -> tuple[Optional[str], Optional[dict]]:
     """Finalize the current investigation and optionally start a new one."""
     final_content = (final_content or "").strip()
 
@@ -1158,21 +1460,7 @@ def _close_session(
 
     print_done(final_content or "(issue resolved — no further action needed)")
 
-    print()
-    try:
-        want_rb = input(
-            f"  Generate a runbook from this session? [{BOLD}y{RESET}/N]: "
-        ).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return None
-
-    if want_rb in ("y", "yes"):
-        print(f"\n  {c(DIM, 'Generating runbook...')}\n")
-        rb = generate_runbook(messages, initial_issue, cluster_ctx)
-        rb_path = SESSION_DIR / f"runbook_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
-        rb_path.write_text(rb)
-        print(rb)
-        print(f"\n{c(GREEN, f'Runbook saved → {rb_path}')}\n")
+    runbook_metadata = _prompt_for_runbook(messages, initial_issue, cluster_ctx)
 
     print()
     try:
@@ -1180,9 +1468,9 @@ def _close_session(
             "  Start a new investigation? Describe the next issue (or press Enter to exit): "
         ).strip()
     except (EOFError, KeyboardInterrupt):
-        return None
+        return None, runbook_metadata
 
-    return new_issue or None
+    return new_issue or None, runbook_metadata
 
 # ── System prompt ─────────────────────────────────────────────────────────────
 
@@ -1209,6 +1497,9 @@ RULES:
 - One tool call per reasoning step — think, then act
 - If a command errors, analyse the error rather than blindly retrying
 - If the issue is ambiguous, ask the operator rather than guessing
+- If you need operator input, prefer ask_user over ending a plain-text response with an open question
+- Retrieved past cases are hints, not proof; only reuse a prior diagnosis or fix when the current evidence matches
+- When retrieved history is present, explain briefly whether it seems applicable before relying on it
 
 OPENSHIFT-SPECIFIC KNOWLEDGE:
 - Routes = Ingress (OpenShift-native load balancer integration)
@@ -1240,7 +1531,8 @@ def run_agent(
     cluster_ctx: str,
     namespace: str,
     initial_issue: str,
-    existing_messages: list = None
+    existing_messages: list = None,
+    session_id: Optional[str] = None,
 ):
     """
     Main ReAct agent loop.
@@ -1249,6 +1541,7 @@ def run_agent(
     global DRY_RUN
     relevant_sessions = find_relevant_sessions(initial_issue, cluster_ctx, namespace)
     history_block = _format_session_references(relevant_sessions)
+    session_id = session_id or _new_session_id(initial_issue)
 
     # Build or restore messages
     if existing_messages:
@@ -1272,8 +1565,12 @@ def run_agent(
             }
         ]
 
+    def persist_active_snapshot():
+        save_active_session(messages, initial_issue, cluster_ctx, namespace, session_id)
+
     # Register auto-save — fires on normal exit AND Ctrl+C
-    atexit.register(save_session, messages, initial_issue, cluster_ctx, namespace)
+    atexit.register(persist_active_snapshot)
+    persist_active_snapshot()
 
     # Header
     print()
@@ -1316,10 +1613,10 @@ def run_agent(
         message = choice.get("message", {})
         finish  = choice.get("finish_reason", "")
 
-        # Show reasoning text if present
+        # Show assistant text if present
         content = message.get("content") or ""
-        if content:
-            print_thought(content)
+        if content and not message.get("tool_calls"):
+            print_assistant(content)
 
         # ── No tool calls → agent has reached a final answer ──────────────────
         if not message.get("tool_calls"):
@@ -1328,12 +1625,14 @@ def run_agent(
 
                 if content:
                     messages.append({"role": "assistant", "content": content})
+                    persist_active_snapshot()
 
                 if no_tool_retry_count <= 2:
                     print(
                         f"  {c(YELLOW, 'LLM returned a plain-text reply without using tools; asking it to continue the ReAct loop.')}"
                     )
                     messages.append(_tool_call_retry_message())
+                    persist_active_snapshot()
                     continue
 
                 print_err(
@@ -1341,24 +1640,76 @@ def run_agent(
                     "This usually means the selected model or backend is not honoring "
                     "tool calling for this request."
                 )
-                restart_issue = _close_session(messages, initial_issue, cluster_ctx, content)
+                follow_up, resolved = _prompt_for_follow_up(content)
+                if follow_up:
+                    messages.append({"role": "user", "content": follow_up})
+                    persist_active_snapshot()
+                    continue
+                if not resolved:
+                    continue
+
+                restart_issue, runbook_metadata = _close_session(
+                    messages, initial_issue, cluster_ctx, content
+                )
                 if restart_issue:
-                    atexit.unregister(save_session)
-                    save_session(messages, initial_issue, cluster_ctx, namespace)
+                    atexit.unregister(persist_active_snapshot)
+                    archive_session(
+                        messages,
+                        initial_issue,
+                        cluster_ctx,
+                        namespace,
+                        session_id,
+                        runbook_metadata=runbook_metadata,
+                    )
 
                     print(f"\n{c(CYAN, '── New session ──')}\n")
                     run_agent(cluster_ctx, namespace, restart_issue)
                     return
+                atexit.unregister(persist_active_snapshot)
+                archive_session(
+                    messages,
+                    initial_issue,
+                    cluster_ctx,
+                    namespace,
+                    session_id,
+                    runbook_metadata=runbook_metadata,
+                )
                 break
 
-            restart_issue = _close_session(messages, initial_issue, cluster_ctx, content)
+            follow_up, resolved = _prompt_for_follow_up(content)
+            if follow_up:
+                messages.append({"role": "user", "content": follow_up})
+                persist_active_snapshot()
+                continue
+            if not resolved:
+                continue
+
+            restart_issue, runbook_metadata = _close_session(
+                messages, initial_issue, cluster_ctx, content
+            )
             if restart_issue:
-                atexit.unregister(save_session)
-                save_session(messages, initial_issue, cluster_ctx, namespace)
+                atexit.unregister(persist_active_snapshot)
+                archive_session(
+                    messages,
+                    initial_issue,
+                    cluster_ctx,
+                    namespace,
+                    session_id,
+                    runbook_metadata=runbook_metadata,
+                )
 
                 print(f"\n{c(CYAN, '── New session ──')}\n")
                 run_agent(cluster_ctx, namespace, restart_issue)
                 return
+            atexit.unregister(persist_active_snapshot)
+            archive_session(
+                messages,
+                initial_issue,
+                cluster_ctx,
+                namespace,
+                session_id,
+                runbook_metadata=runbook_metadata,
+            )
             break
 
         # ── Add assistant message to conversation history ─────────────────────
@@ -1369,10 +1720,12 @@ def run_agent(
             "content":    content,
             "tool_calls": message["tool_calls"],
         })
+        persist_active_snapshot()
 
         # ── Execute each tool call ────────────────────────────────────────────
         restart_issue = None
         session_close_summary = None
+        runbook_metadata = None
 
         for tc in message["tool_calls"]:
             fn_name  = tc["function"]["name"]
@@ -1391,6 +1744,7 @@ def run_agent(
                 "tool_call_id": tc_id,
                 "content":      observation,
             })
+            persist_active_snapshot()
 
             # Handle special control signals from tools
             if observation == "USER_EXIT":
@@ -1406,7 +1760,15 @@ def run_agent(
 
         # ── Restart with a fresh session if requested ─────────────────────────
         if session_close_summary is not None:
-            restart_issue = _close_session(
+            follow_up, resolved = _prompt_for_follow_up(session_close_summary)
+            if follow_up:
+                messages.append({"role": "user", "content": follow_up})
+                persist_active_snapshot()
+                continue
+            if not resolved:
+                continue
+
+            restart_issue, runbook_metadata = _close_session(
                 messages,
                 initial_issue,
                 cluster_ctx,
@@ -1415,8 +1777,15 @@ def run_agent(
 
         if restart_issue:
             # Unregister old atexit, save current session
-            atexit.unregister(save_session)
-            save_session(messages, initial_issue, cluster_ctx, namespace)
+            atexit.unregister(persist_active_snapshot)
+            archive_session(
+                messages,
+                initial_issue,
+                cluster_ctx,
+                namespace,
+                session_id,
+                runbook_metadata=runbook_metadata,
+            )
 
             print(f"\n{c(CYAN, '── New session ──')}\n")
             # Recurse with clean state
@@ -1604,8 +1973,11 @@ def main():
             sys.exit(1)
 
         existing_messages = data.get("messages")
+        session_id = None
         if not existing_messages:
             existing_messages = _resume_messages_from_summary(data)
+        else:
+            session_id = data.get("session_id") or _new_session_id(data.get("issue", "resumed-session"))
 
         print(f"\n{c(CYAN, 'Resuming session:')}")
         print(f"  Title   : {data.get('title', data.get('issue', '?'))}")
@@ -1619,7 +1991,8 @@ def main():
             cluster_ctx=data.get("cluster_ctx", args.cluster),
             namespace=data.get("namespace", args.ns),
             initial_issue=data.get("issue", "resumed session"),
-            existing_messages=existing_messages
+            existing_messages=existing_messages,
+            session_id=session_id,
         )
         sys.exit(0)
 
